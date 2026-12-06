@@ -1,14 +1,53 @@
-// Lector automático de precios de Valor real.
-// Corre en GitHub Actions. Lee la tabla "fuentes" y guarda un precio nuevo en "precios" por cada una.
+// Lector automático de precios de Valor real (versión 2).
+// Corre en GitHub Actions todos los días.
+// 1) Busca cada producto de la tabla "productos" en las tiendas VTEX (Carrefour, Jumbo, Disco...) que tengan "dominio".
+// 2) Además revisa las páginas sueltas de la tabla "fuentes" (si hay).
 import { createClient } from "@supabase/supabase-js";
 
 const SUPABASE_URL = "https://bxantnrmipxwkbmupjqw.supabase.co";
 const SUPABASE_KEY = "sb_publishable_QAhB5XR8yIp8xyoidOqM5Q_7o8T9-uC";
 const UA = "ValorRealBot/1.0 (+https://valor-real-eta.vercel.app)";
-
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
+const pausa = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// --- Mercado Libre (API oficial) ---
+// ---------- Utilidades de texto ----------
+const norm = (s) =>
+  String(s)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/(\d)([a-z])/g, "$1 $2")
+    .replace(/([a-z])(\d)/g, "$1 $2");
+const tokens = (s) => norm(s).split(/[^a-z0-9]+/).filter(Boolean);
+
+// ---------- Tiendas VTEX: búsqueda automática por producto ----------
+async function vtexPrecio(dominio, prod) {
+  const term = prod.ean || prod.nombre;
+  const url = `https://${dominio}/api/catalog_system/pub/products/search?ft=${encodeURIComponent(term)}&_from=0&_to=19`;
+  const r = await fetch(url, { headers: { "User-Agent": UA, Accept: "application/json" } });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const lista = await r.json();
+  const buscados = tokens(prod.nombre);
+  for (const p of lista) {
+    const delProducto = tokens(`${p.productName} ${p.brand || ""}`);
+    const coincide = prod.ean
+      ? (p.items || []).some((i) => i.ean === prod.ean)
+      : buscados.every((t) => delProducto.includes(t));
+    if (!coincide) continue;
+    for (const item of p.items || []) {
+      if (prod.ean && item.ean !== prod.ean) continue;
+      for (const s of item.sellers || []) {
+        const o = s.commertialOffer;
+        if (o && o.AvailableQuantity > 0 && o.Price > 0) {
+          return { precio: o.Price, cartel: o.ListPrice > o.Price ? o.ListPrice : null, nombre: p.productName };
+        }
+      }
+    }
+  }
+  throw new Error("No encontré el producto con stock");
+}
+
+// ---------- Mercado Libre (API oficial, requiere aplicación aprobada) ----------
 let mlToken = null;
 async function mlPrecio(ref) {
   const m = String(ref).match(/MLA-?(\d+)/);
@@ -20,8 +59,8 @@ async function mlPrecio(ref) {
       headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
       body: new URLSearchParams({
         grant_type: "client_credentials",
-        client_id: process.env.ML_CLIENT_ID,
-        client_secret: process.env.ML_CLIENT_SECRET,
+        client_id: process.env.ML_CLIENT_ID || "",
+        client_secret: process.env.ML_CLIENT_SECRET || "",
       }),
     });
     if (!r.ok) throw new Error("Token de Mercado Libre: HTTP " + r.status);
@@ -38,7 +77,7 @@ async function mlPrecio(ref) {
   return { precio, cartel: reg > precio ? reg : null };
 }
 
-// --- Otras tiendas: datos estructurados (JSON-LD) de la página del producto ---
+// ---------- Páginas sueltas con datos estructurados (JSON-LD) ----------
 async function paginaPrecio(url) {
   const r = await fetch(url, { headers: { "User-Agent": UA, "Accept-Language": "es-AR" } });
   if (!r.ok) throw new Error("HTTP " + r.status);
@@ -52,44 +91,68 @@ async function paginaPrecio(url) {
       if (!n || ![].concat(n["@type"] || []).includes("Product")) continue;
       const o = [].concat(n.offers || [])[0];
       if (!o) continue;
+      if (/OutOfStock|SoldOut|Discontinued/i.test(String(o.availability || ""))) {
+        throw new Error("Sin stock: el precio no es comprable, se omite");
+      }
       const p = Number(o.price ?? o.lowPrice);
-      if (p > 0) return { precio: p, cartel: null };
+      if (p > 0) {
+        if (!o.availability && /Agotado/i.test(html)) throw new Error("La página dice 'Agotado', se omite");
+        return { precio: p, cartel: null };
+      }
     }
   }
   throw new Error("La página no tiene precio en datos estructurados");
 }
 
-// --- Programa principal ---
+// ---------- Programa principal ----------
 const { error: eLogin } = await sb.auth.signInWithPassword({
   email: process.env.BOT_EMAIL,
   password: process.env.BOT_PASSWORD,
 });
 if (eLogin) throw new Error("Login: " + eLogin.message);
 
+let ok = 0, fallos = 0;
+async function guardar(producto_id, tienda_id, d, etiqueta) {
+  const { error } = await sb.from("precios").insert({
+    producto_id, tienda_id, precio: d.precio, precio_cartel: d.cartel, fuente: "automatica",
+  });
+  if (error) throw new Error("Guardar: " + error.message);
+  console.log(`OK    ${etiqueta} -> $${d.precio}${d.cartel ? " (cartel $" + d.cartel + ")" : ""}`);
+  ok++;
+}
+
+// 1) Búsqueda automática en tiendas VTEX
+const { data: prods, error: eP } = await sb.from("productos").select("id,nombre,ean");
+const { data: tvtex, error: eT } = await sb.from("tiendas").select("id,nombre,dominio").not("dominio", "is", null);
+if (eP || eT) throw new Error("Leer productos/tiendas: " + (eP || eT).message);
+console.log(`Productos: ${prods.length} · Tiendas con búsqueda automática: ${tvtex.length}`);
+for (const prod of prods) {
+  for (const t of tvtex) {
+    const etiqueta = `${prod.nombre} @ ${t.nombre}`;
+    try {
+      await guardar(prod.id, t.id, await vtexPrecio(t.dominio, prod), etiqueta);
+    } catch (e) {
+      console.log(`FALLÓ ${etiqueta} -> ${e.message}`);
+      fallos++;
+    }
+    await pausa(1500);
+  }
+}
+
+// 2) Páginas sueltas (tabla "fuentes")
 const { data: fuentes, error: eF } = await sb.from("fuentes").select("*");
 if (eF) throw new Error("Leer fuentes: " + eF.message);
-console.log(`Fuentes a revisar: ${fuentes.length}`);
-
-let ok = 0, fallos = 0;
 for (const f of fuentes) {
   try {
-    const { precio, cartel } = f.tipo === "ml_item" ? await mlPrecio(f.referencia) : await paginaPrecio(f.referencia);
-    if (!(precio > 0)) throw new Error("Precio inválido");
-    const { error } = await sb.from("precios").insert({
-      producto_id: f.producto_id,
-      tienda_id: f.tienda_id,
-      precio,
-      precio_cartel: cartel,
-      fuente: "automatica",
-    });
-    if (error) throw new Error("Guardar: " + error.message);
-    console.log(`OK    ${f.referencia} -> $${precio}${cartel ? " (cartel $" + cartel + ")" : ""}`);
-    ok++;
+    const d = f.tipo === "ml_item" ? await mlPrecio(f.referencia) : await paginaPrecio(f.referencia);
+    if (!(d.precio > 0)) throw new Error("Precio inválido");
+    await guardar(f.producto_id, f.tienda_id, d, f.referencia);
   } catch (e) {
     console.log(`FALLÓ ${f.referencia} -> ${e.message}`);
     fallos++;
   }
-  await new Promise((r) => setTimeout(r, 2000)); // pausa entre pedidos
+  await pausa(2000);
 }
+
 console.log(`Listo: ${ok} guardados, ${fallos} con error.`);
 if (ok === 0 && fallos > 0) process.exit(1);
