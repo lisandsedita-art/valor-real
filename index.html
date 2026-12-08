@@ -24,6 +24,7 @@ button:disabled{opacity:.5}
 .item{display:flex;justify-content:space-between;gap:8px;padding:10px 0;border-top:1px solid var(--line);font-size:15px}
 .item small{color:var(--mute);display:block}
 .item s{color:var(--cartel);font-size:13px}
+.pick{display:block;width:100%;text-align:left;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:6px 0 0;font-weight:400}.pick small{display:block;color:var(--mute);font-size:13px}.pick.sel{border-color:var(--real)}
 .hide{display:none}
 </style>
 </head>
@@ -41,7 +42,9 @@ button:disabled{opacity:.5}
 
 <section id="app" class="hide">
   <div class="card">
-    <label for="prod">Producto</label><select id="prod"></select>
+    <label for="q">Buscar producto</label><input id="q" type="search" placeholder="Ej: yerba, aceite, leche…" autocomplete="off">
+    <div id="res"></div>
+    <p class="sub" id="selnom" style="margin-top:12px;font-weight:600"></p>
     <div id="resumen" style="margin-top:16px"></div>
   </div>
   <div class="card">
@@ -86,11 +89,28 @@ $("crear").onclick=async function(){
 };
 $("salir").onclick=function(){loaded=false;sb.auth.signOut()};
 
+var prodId=null,timer=null;
 async function catalog(){
-  var p=await sb.from("productos").select("id,nombre").order("nombre");
   var t=await sb.from("tiendas").select("id,nombre").order("nombre");
-  fill($("prod"),p.data||[]);fill($("tienda"),t.data||[]);
-  $("prod").onchange=refresh;refresh();
+  fill($("tienda"),t.data||[]);
+  $("q").oninput=function(){clearTimeout(timer);timer=setTimeout(buscar,300)};
+  buscar();
+}
+async function buscar(){
+  var q=$("q").value.trim(),res=$("res");
+  var req=sb.from("resumen_productos").select("id,nombre,n_precios,n_tiendas").order("n_tiendas",{ascending:false}).order("n_precios",{ascending:false}).limit(12);
+  if(q)req=req.ilike("nombre","%"+q+"%");
+  var r=await req;res.innerHTML="";
+  var rows=r.data||[];
+  if(!rows.length){res.textContent="No encontré productos con ese nombre.";return}
+  rows.forEach(function(x){
+    var b=document.createElement("button");b.className="pick"+(x.id===prodId?" sel":"");
+    var n=document.createElement("span");n.textContent=x.nombre;
+    var s=document.createElement("small");s.textContent=x.n_precios+" precio"+(x.n_precios>1?"s":"")+" · "+x.n_tiendas+" tienda"+(x.n_tiendas>1?"s":"");
+    b.appendChild(n);b.appendChild(s);
+    b.onclick=function(){prodId=x.id;$("selnom").textContent=x.nombre;buscar();refresh()};
+    res.appendChild(b);
+  });
 }
 function fill(sel,rows){
   sel.innerHTML="";
@@ -98,17 +118,18 @@ function fill(sel,rows){
 }
 
 async function refresh(){
-  var id=$("prod").value;if(!id)return;
-  var r=await sb.from("precios").select("precio,precio_cartel,fecha,tiendas(nombre)").eq("producto_id",id).order("fecha",{ascending:false}).limit(50);
+  var id=prodId;if(!id)return;
+  var r=await sb.from("precios").select("precio,precio_cartel,fecha,tiendas(nombre,grupo)").eq("producto_id",id).order("fecha",{ascending:false}).limit(200);
   var rows=r.data||[],res=$("resumen"),lista=$("lista");
   res.innerHTML="";lista.innerHTML="";
   if(!rows.length){res.textContent="Todavía no hay precios cargados para este producto.";return}
-  var ref=median(rows.map(function(x){return Number(x.precio)}));
-  var tiendas={};rows.forEach(function(x){tiendas[x.tiendas&&x.tiendas.nombre]=1});
-  var nt=Object.keys(tiendas).length;
+  var ult={};
+  rows.forEach(function(x){var k=(x.tiendas&&(x.tiendas.grupo||x.tiendas.nombre))||"?";if(!ult[k])ult[k]=Number(x.precio)});
+  var vals=Object.keys(ult).map(function(k){return ult[k]}),ng=vals.length;
+  var ref=median(vals);
   var big=document.createElement("div");big.className="ref";big.textContent=money(ref);
   var sub=document.createElement("div");sub.className="sub";
-  sub.textContent="Referencia con "+rows.length+" precio"+(rows.length>1?"s":"")+" de "+nt+" tienda"+(nt>1?"s":"")+(rows.length<5||nt<2?". Poca información: todavía no es confiable.":".");
+  sub.textContent="Referencia con "+ng+" fuente"+(ng>1?"s":"")+" independiente"+(ng>1?"s":"")+(ng>1?" (de "+money(Math.min.apply(null,vals))+" a "+money(Math.max.apply(null,vals))+")":"")+(ng<3?". Poca información: todavía no es confiable.":".");
   res.appendChild(big);res.appendChild(sub);
   rows.forEach(function(x){
     var d=document.createElement("div");d.className="item";
@@ -133,6 +154,7 @@ async function resize(file){
 
 $("enviar").onclick=async function(){
   var m=$("pmsg"),precio=num($("precio").value),cartel=$("cartel").value.trim()?num($("cartel").value):null;
+  if(!prodId){say(m,"Elegí un producto primero.",false);return}
   if(!precio||precio<=0){say(m,"Ingresá un precio válido.",false);return}
   if($("cartel").value.trim()&&(!cartel||cartel<precio)){say(m,"El precio de cartel tiene que ser mayor o igual al que se paga.",false);return}
   $("enviar").disabled=true;say(m,"Guardando…",true);
@@ -144,7 +166,7 @@ $("enviar").onclick=async function(){
       if(up.error)throw up.error;
       url=sb.storage.from("fotos-precios").getPublicUrl(path).data.publicUrl;
     }
-    var ins=await sb.from("precios").insert({producto_id:$("prod").value,tienda_id:$("tienda").value,precio:precio,precio_cartel:cartel,fuente:"usuario",foto_url:url});
+    var ins=await sb.from("precios").insert({producto_id:prodId,tienda_id:$("tienda").value,precio:precio,precio_cartel:cartel,fuente:"usuario",foto_url:url});
     if(ins.error)throw ins.error;
     $("precio").value="";$("cartel").value="";$("foto").value="";
     say(m,"Precio guardado. ¡Gracias!",true);refresh();
