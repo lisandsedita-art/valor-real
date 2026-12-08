@@ -1,16 +1,19 @@
-// Lector automático de precios de Valor real (versión 2).
+// Lector automático de precios de Valor real (versión 3).
 // Corre en GitHub Actions todos los días.
-// 1) Busca cada producto de la tabla "productos" en las tiendas VTEX (Carrefour, Jumbo, Disco...) que tengan "dominio".
-// 2) Además revisa las páginas sueltas de la tabla "fuentes" (si hay).
+// 1) DESCUBRE productos solo: recorre el catálogo de cada tienda VTEX (Carrefour, Jumbo, Disco...),
+//    junta los que están en 2 o más grupos de tiendas (mismo código de barras) y guarda sus precios.
+// 2) Busca por nombre los productos cargados a mano que no tienen código de barras.
+// 3) Revisa las páginas sueltas de la tabla "fuentes" (si hay).
 import { createClient } from "@supabase/supabase-js";
 
 const SUPABASE_URL = "https://bxantnrmipxwkbmupjqw.supabase.co";
 const SUPABASE_KEY = "sb_publishable_QAhB5XR8yIp8xyoidOqM5Q_7o8T9-uC";
 const UA = "ValorRealBot/1.0 (+https://valor-real-eta.vercel.app)";
+const MAX_POR_TIENDA = 2500; // límite de la API de VTEX por búsqueda
+const PAGINA = 50;
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 const pausa = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ---------- Utilidades de texto ----------
 const norm = (s) =>
   String(s)
     .normalize("NFD")
@@ -20,26 +23,53 @@ const norm = (s) =>
     .replace(/([a-z])(\d)/g, "$1 $2");
 const tokens = (s) => norm(s).split(/[^a-z0-9]+/).filter(Boolean);
 
-// ---------- Tiendas VTEX: búsqueda automática por producto ----------
+// ---------- VTEX: catálogo completo (los más vendidos primero) ----------
+async function catalogoVtex(dominio) {
+  const out = [];
+  for (let desde = 0; desde < MAX_POR_TIENDA; desde += PAGINA) {
+    const url = `https://${dominio}/api/catalog_system/pub/products/search?O=OrderByTopSaleDESC&_from=${desde}&_to=${desde + PAGINA - 1}`;
+    const r = await fetch(url, { headers: { "User-Agent": UA, Accept: "application/json" } });
+    if (!r.ok) {
+      if (desde === 0) throw new Error("HTTP " + r.status);
+      break;
+    }
+    const lista = await r.json();
+    if (!Array.isArray(lista) || lista.length === 0) break;
+    for (const p of lista) {
+      for (const item of p.items || []) {
+        const ean = String(item.ean || "").trim();
+        if (!/^\d{8,14}$/.test(ean)) continue;
+        const o = (item.sellers || []).map((s) => s.commertialOffer).find((x) => x && x.AvailableQuantity > 0 && x.Price > 0);
+        if (!o) continue;
+        out.push({
+          ean,
+          nombre: item.nameComplete || p.productName,
+          marca: p.brand || null,
+          precio: o.Price,
+          cartel: o.ListPrice > o.Price ? o.ListPrice : null,
+        });
+      }
+    }
+    await pausa(1200);
+  }
+  return out;
+}
+
+// ---------- VTEX: búsqueda por nombre (productos sin código de barras) ----------
 async function vtexPrecio(dominio, prod) {
-  const term = prod.ean || prod.nombre;
-  const url = `https://${dominio}/api/catalog_system/pub/products/search?ft=${encodeURIComponent(term)}&_from=0&_to=19`;
+  const url = `https://${dominio}/api/catalog_system/pub/products/search?ft=${encodeURIComponent(prod.nombre)}&_from=0&_to=19`;
   const r = await fetch(url, { headers: { "User-Agent": UA, Accept: "application/json" } });
   if (!r.ok) throw new Error("HTTP " + r.status);
   const lista = await r.json();
   const buscados = tokens(prod.nombre);
   for (const p of lista) {
     const delProducto = tokens(`${p.productName} ${p.brand || ""}`);
-    const coincide = prod.ean
-      ? (p.items || []).some((i) => i.ean === prod.ean)
-      : buscados.every((t) => delProducto.includes(t));
-    if (!coincide) continue;
+    if (!buscados.every((t) => delProducto.includes(t))) continue;
     for (const item of p.items || []) {
-      if (prod.ean && item.ean !== prod.ean) continue;
       for (const s of item.sellers || []) {
         const o = s.commertialOffer;
         if (o && o.AvailableQuantity > 0 && o.Price > 0) {
-          return { precio: o.Price, cartel: o.ListPrice > o.Price ? o.ListPrice : null, nombre: p.productName };
+          return { precio: o.Price, cartel: o.ListPrice > o.Price ? o.ListPrice : null };
         }
       }
     }
@@ -121,12 +151,71 @@ async function guardar(producto_id, tienda_id, d, etiqueta) {
   ok++;
 }
 
-// 1) Búsqueda automática en tiendas VTEX
-const { data: prods, error: eP } = await sb.from("productos").select("id,nombre,ean");
-const { data: tvtex, error: eT } = await sb.from("tiendas").select("id,nombre,dominio").not("dominio", "is", null);
-if (eP || eT) throw new Error("Leer productos/tiendas: " + (eP || eT).message);
-console.log(`Productos: ${prods.length} · Tiendas con búsqueda automática: ${tvtex.length}`);
-for (const prod of prods) {
+async function mapaEan() {
+  const m = new Map();
+  for (let d = 0; ; d += 1000) {
+    const { data, error } = await sb.from("productos").select("id,ean").not("ean", "is", null).range(d, d + 999);
+    if (error) throw new Error("Leer productos: " + error.message);
+    data.forEach((p) => m.set(p.ean, p.id));
+    if (data.length < 1000) break;
+  }
+  return m;
+}
+
+const { data: tvtex, error: eT } = await sb.from("tiendas").select("id,nombre,dominio,grupo").not("dominio", "is", null);
+if (eT) throw new Error("Leer tiendas: " + eT.message);
+
+// 1) Descubrimiento automático por código de barras
+const catalogo = new Map(); // ean -> { nombre, marca, tiendas: {tiendaId: {precio,cartel}}, grupos:Set }
+for (const t of tvtex) {
+  try {
+    const items = await catalogoVtex(t.dominio);
+    console.log(`Catálogo ${t.nombre}: ${items.length} productos con código de barras y stock`);
+    for (const it of items) {
+      let c = catalogo.get(it.ean);
+      if (!c) { c = { nombre: it.nombre, marca: it.marca, tiendas: {}, grupos: new Set() }; catalogo.set(it.ean, c); }
+      c.tiendas[t.id] = { precio: it.precio, cartel: it.cartel };
+      c.grupos.add(t.grupo || t.nombre);
+    }
+  } catch (e) {
+    console.log(`FALLÓ catálogo ${t.nombre} -> ${e.message}`);
+    fallos++;
+  }
+}
+const comparables = [...catalogo.entries()].filter(([, c]) => c.grupos.size >= 2);
+console.log(`Productos en 2 o más grupos de tiendas (comparables): ${comparables.length}`);
+
+if (comparables.length > 0) {
+  let ids = await mapaEan();
+  const nuevos = comparables.filter(([ean]) => !ids.has(ean));
+  for (let i = 0; i < nuevos.length; i += 300) {
+    const lote = nuevos.slice(i, i + 300).map(([ean, c]) => ({ ean, nombre: c.nombre, marca: c.marca }));
+    const { error } = await sb.from("productos").upsert(lote, { onConflict: "ean", ignoreDuplicates: true });
+    if (error) { console.log("FALLÓ crear productos -> " + error.message); fallos++; break; }
+  }
+  ids = await mapaEan();
+  console.log(`Productos nuevos creados: ${nuevos.length}`);
+
+  const filas = [];
+  for (const [ean, c] of comparables) {
+    const pid = ids.get(ean);
+    if (!pid) continue;
+    for (const [tid, v] of Object.entries(c.tiendas)) {
+      filas.push({ producto_id: pid, tienda_id: tid, precio: v.precio, precio_cartel: v.cartel, fuente: "automatica" });
+    }
+  }
+  for (let i = 0; i < filas.length; i += 500) {
+    const { error } = await sb.from("precios").insert(filas.slice(i, i + 500));
+    if (error) { console.log("FALLÓ guardar precios -> " + error.message); fallos++; }
+    else ok += Math.min(500, filas.length - i);
+  }
+  console.log(`Precios enviados: ${filas.length} (los repetidos de los últimos 7 días se descartan solos)`);
+}
+
+// 2) Productos cargados a mano, sin código de barras: búsqueda por nombre
+const { data: sinEan, error: eP } = await sb.from("productos").select("id,nombre").is("ean", null);
+if (eP) throw new Error("Leer productos sin EAN: " + eP.message);
+for (const prod of sinEan) {
   for (const t of tvtex) {
     const etiqueta = `${prod.nombre} @ ${t.nombre}`;
     try {
@@ -139,7 +228,7 @@ for (const prod of prods) {
   }
 }
 
-// 2) Páginas sueltas (tabla "fuentes")
+// 3) Páginas sueltas (tabla "fuentes")
 const { data: fuentes, error: eF } = await sb.from("fuentes").select("*");
 if (eF) throw new Error("Leer fuentes: " + eF.message);
 for (const f of fuentes) {
