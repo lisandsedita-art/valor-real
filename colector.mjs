@@ -1,6 +1,6 @@
 // Lector automático de precios de Valor real (versión 3).
 // Corre en GitHub Actions todos los días.
-// 1) DESCUBRE productos solo: recorre el catálogo de cada tienda VTEX (Carrefour, Jumbo, Disco, Naldo...) y sus categorías de electro,
+// 1) DESCUBRE productos solo: recorre el catálogo de cada tienda VTEX (Carrefour, Jumbo, Disco, Naldo...) y búsquedas de electro,
 //    junta los que están en 2 o más grupos de tiendas (mismo código de barras) y guarda sus precios.
 // 2) Busca por nombre los productos cargados a mano que no tienen código de barras.
 // 3) Revisa las páginas sueltas de la tabla "fuentes" (si hay).
@@ -26,11 +26,16 @@ const norm = (s) =>
 const tokens = (s) => norm(s).split(/[^a-z0-9]+/).filter(Boolean);
 
 // ---------- VTEX: catálogo completo (los más vendidos primero) ----------
-async function catalogoVtex(dominio, filtro = "") {
+async function catalogoVtex(dominio, filtro = "", max = MAX_POR_TIENDA) {
   const out = [];
-  for (let desde = 0; desde < MAX_POR_TIENDA; desde += PAGINA) {
+  for (let desde = 0; desde < max; desde += PAGINA) {
     const url = `https://${dominio}/api/catalog_system/pub/products/search?O=OrderByTopSaleDESC${filtro}&_from=${desde}&_to=${desde + PAGINA - 1}`;
-    const r = await fetch(url, { headers: { "User-Agent": UA, Accept: "application/json" } });
+    let r;
+    for (let intento = 0; intento < 4; intento++) {
+      r = await fetch(url, { headers: { "User-Agent": UA, Accept: "application/json" } });
+      if (r.status !== 429) break;
+      await pausa(8000 * (intento + 1)); // la tienda pidió ir más despacio
+    }
     if (!r.ok) {
       if (desde === 0) throw new Error("HTTP " + r.status);
       break;
@@ -48,7 +53,7 @@ async function catalogoVtex(dominio, filtro = "") {
           nombre: item.nameComplete || p.productName,
           marca: p.brand || null,
           precio: o.Price,
-          cartel: o.ListPrice > o.Price ? o.ListPrice : null,
+          cartel: o.ListPrice > o.Price && o.ListPrice <= o.Price * 2.5 ? o.ListPrice : null,
         });
       }
     }
@@ -57,23 +62,12 @@ async function catalogoVtex(dominio, filtro = "") {
   return out;
 }
 
-// ---------- VTEX: categorías de electrodomésticos y tecnología ----------
-const RE_ELECTRO = /electro|tecnolog|televis|\btv\b|celular|telefon|climatiz|audio|computac|informatica|pequenos/;
-async function rutasElectro(dominio) {
-  const r = await fetch(`https://${dominio}/api/catalog_system/pub/category/tree/3`, {
-    headers: { "User-Agent": UA, Accept: "application/json" },
-  });
-  if (!r.ok) throw new Error("categorías HTTP " + r.status);
-  const arbol = await r.json();
-  const rutas = [];
-  for (const dep of arbol) {
-    if (!RE_ELECTRO.test(norm(dep.name))) continue;
-    const hijos = dep.children || [];
-    if (hijos.length === 0) rutas.push(`/${dep.id}/`);
-    for (const h of hijos) rutas.push(`/${dep.id}/${h.id}/`);
-  }
-  return rutas;
-}
+// ---------- VTEX: búsquedas de electrodomésticos y tecnología ----------
+const PALABRAS_ELECTRO = [
+  "licuadora", "pava electrica", "tostadora", "microondas", "batidora", "cafetera", "freidora",
+  "aspiradora", "ventilador", "aire acondicionado", "heladera", "lavarropas", "televisor",
+  "smart tv", "celular", "auriculares", "parlante", "notebook", "planchita", "secador de pelo",
+];
 
 // ---------- VTEX: búsqueda por nombre (productos sin código de barras) ----------
 async function vtexPrecio(dominio, prod) {
@@ -89,7 +83,7 @@ async function vtexPrecio(dominio, prod) {
       for (const s of item.sellers || []) {
         const o = s.commertialOffer;
         if (o && o.AvailableQuantity > 0 && o.Price > 0) {
-          return { precio: o.Price, cartel: o.ListPrice > o.Price ? o.ListPrice : null };
+          return { precio: o.Price, cartel: o.ListPrice > o.Price && o.ListPrice <= o.Price * 2.5 ? o.ListPrice : null };
         }
       }
     }
@@ -191,22 +185,17 @@ for (const t of tvtex) {
   try {
     const items = await catalogoVtex(t.dominio);
     log(`Catálogo ${t.nombre}: ${items.length} productos con código de barras y stock`);
-    try {
-      const rutas = await rutasElectro(t.dominio);
-      let nElectro = 0;
-      for (const ruta of rutas) {
-        try {
-          const extra = await catalogoVtex(t.dominio, `&fq=C:${ruta}`);
-          nElectro += extra.length;
-          items.push(...extra);
-        } catch (e) {
-          log(`FALLÓ categoría ${t.nombre} ${ruta} -> ${e.message}`);
-        }
+    let nElectro = 0;
+    for (const palabra of PALABRAS_ELECTRO) {
+      try {
+        const extra = await catalogoVtex(t.dominio, `&ft=${encodeURIComponent(palabra)}`, 200);
+        nElectro += extra.length;
+        items.push(...extra);
+      } catch (e) {
+        log(`FALLÓ búsqueda "${palabra}" en ${t.nombre} -> ${e.message}`);
       }
-      log(`Electro ${t.nombre}: ${nElectro} productos en ${rutas.length} categorías`);
-    } catch (e) {
-      log(`FALLÓ electro ${t.nombre} -> ${e.message}`);
     }
+    log(`Electro ${t.nombre}: ${nElectro} productos en ${PALABRAS_ELECTRO.length} búsquedas`);
     for (const it of items) {
       let c = catalogo.get(it.ean);
       if (!c) { c = { nombre: it.nombre, marca: it.marca, tiendas: {}, grupos: new Set() }; catalogo.set(it.ean, c); }
