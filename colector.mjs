@@ -155,6 +155,16 @@ const { error: eLogin } = await sb.auth.signInWithPassword({
 });
 if (eLogin) throw new Error("Login: " + eLogin.message);
 
+// Configuración que se puede cambiar desde la base, sin tocar este archivo (tabla config_colector)
+const cfg = {};
+{
+  const { data } = await sb.from("config_colector").select("clave,valor");
+  (data || []).forEach((r) => { cfg[r.clave] = r.valor; });
+}
+const PALABRAS = Array.isArray(cfg.palabras) && cfg.palabras.length ? cfg.palabras : PALABRAS_ELECTRO;
+const MAX_BUSQUEDA = Number(cfg.max_por_busqueda) || 200;
+log(`Configuración: ${PALABRAS.length} palabras de búsqueda, hasta ${MAX_BUSQUEDA} resultados por búsqueda`);
+
 let ok = 0, fallos = 0;
 async function guardar(producto_id, tienda_id, d, etiqueta) {
   const { error } = await sb.from("precios").insert({
@@ -186,16 +196,16 @@ for (const t of tvtex) {
     const items = await catalogoVtex(t.dominio);
     log(`Catálogo ${t.nombre}: ${items.length} productos con código de barras y stock`);
     let nElectro = 0;
-    for (const palabra of PALABRAS_ELECTRO) {
+    for (const palabra of PALABRAS) {
       try {
-        const extra = await catalogoVtex(t.dominio, `&ft=${encodeURIComponent(palabra)}`, 200);
+        const extra = await catalogoVtex(t.dominio, `&ft=${encodeURIComponent(palabra)}`, MAX_BUSQUEDA);
         nElectro += extra.length;
         items.push(...extra);
       } catch (e) {
         log(`FALLÓ búsqueda "${palabra}" en ${t.nombre} -> ${e.message}`);
       }
     }
-    log(`Electro ${t.nombre}: ${nElectro} productos en ${PALABRAS_ELECTRO.length} búsquedas`);
+    log(`Electro ${t.nombre}: ${nElectro} productos en ${PALABRAS.length} búsquedas`);
     for (const it of items) {
       let c = catalogo.get(it.ean);
       if (!c) { c = { nombre: it.nombre, marca: it.marca, tiendas: {}, grupos: new Set() }; catalogo.set(it.ean, c); }
