@@ -1,6 +1,6 @@
 // Lector automático de precios de Valor real (versión 3).
 // Corre en GitHub Actions todos los días.
-// 1) DESCUBRE productos solo: recorre el catálogo de cada tienda VTEX (Carrefour, Jumbo, Disco...),
+// 1) DESCUBRE productos solo: recorre el catálogo de cada tienda VTEX (Carrefour, Jumbo, Disco, Naldo...) y sus categorías de electro,
 //    junta los que están en 2 o más grupos de tiendas (mismo código de barras) y guarda sus precios.
 // 2) Busca por nombre los productos cargados a mano que no tienen código de barras.
 // 3) Revisa las páginas sueltas de la tabla "fuentes" (si hay).
@@ -13,6 +13,8 @@ const MAX_POR_TIENDA = 2500; // límite de la API de VTEX por búsqueda
 const PAGINA = 50;
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 const pausa = (ms) => new Promise((r) => setTimeout(r, ms));
+const registro = [];
+const log = (m) => { console.log(m); registro.push(String(m)); };
 
 const norm = (s) =>
   String(s)
@@ -24,10 +26,10 @@ const norm = (s) =>
 const tokens = (s) => norm(s).split(/[^a-z0-9]+/).filter(Boolean);
 
 // ---------- VTEX: catálogo completo (los más vendidos primero) ----------
-async function catalogoVtex(dominio) {
+async function catalogoVtex(dominio, filtro = "") {
   const out = [];
   for (let desde = 0; desde < MAX_POR_TIENDA; desde += PAGINA) {
-    const url = `https://${dominio}/api/catalog_system/pub/products/search?O=OrderByTopSaleDESC&_from=${desde}&_to=${desde + PAGINA - 1}`;
+    const url = `https://${dominio}/api/catalog_system/pub/products/search?O=OrderByTopSaleDESC${filtro}&_from=${desde}&_to=${desde + PAGINA - 1}`;
     const r = await fetch(url, { headers: { "User-Agent": UA, Accept: "application/json" } });
     if (!r.ok) {
       if (desde === 0) throw new Error("HTTP " + r.status);
@@ -53,6 +55,24 @@ async function catalogoVtex(dominio) {
     await pausa(1200);
   }
   return out;
+}
+
+// ---------- VTEX: categorías de electrodomésticos y tecnología ----------
+const RE_ELECTRO = /electro|tecnolog|televis|\btv\b|celular|telefon|climatiz|audio|computac|informatica|pequenos/;
+async function rutasElectro(dominio) {
+  const r = await fetch(`https://${dominio}/api/catalog_system/pub/category/tree/3`, {
+    headers: { "User-Agent": UA, Accept: "application/json" },
+  });
+  if (!r.ok) throw new Error("categorías HTTP " + r.status);
+  const arbol = await r.json();
+  const rutas = [];
+  for (const dep of arbol) {
+    if (!RE_ELECTRO.test(norm(dep.name))) continue;
+    const hijos = dep.children || [];
+    if (hijos.length === 0) rutas.push(`/${dep.id}/`);
+    for (const h of hijos) rutas.push(`/${dep.id}/${h.id}/`);
+  }
+  return rutas;
 }
 
 // ---------- VTEX: búsqueda por nombre (productos sin código de barras) ----------
@@ -147,7 +167,7 @@ async function guardar(producto_id, tienda_id, d, etiqueta) {
     producto_id, tienda_id, precio: d.precio, precio_cartel: d.cartel, fuente: "automatica",
   });
   if (error) throw new Error("Guardar: " + error.message);
-  console.log(`OK    ${etiqueta} -> $${d.precio}${d.cartel ? " (cartel $" + d.cartel + ")" : ""}`);
+  log(`OK    ${etiqueta} -> $${d.precio}${d.cartel ? " (cartel $" + d.cartel + ")" : ""}`);
   ok++;
 }
 
@@ -170,7 +190,23 @@ const catalogo = new Map(); // ean -> { nombre, marca, tiendas: {tiendaId: {prec
 for (const t of tvtex) {
   try {
     const items = await catalogoVtex(t.dominio);
-    console.log(`Catálogo ${t.nombre}: ${items.length} productos con código de barras y stock`);
+    log(`Catálogo ${t.nombre}: ${items.length} productos con código de barras y stock`);
+    try {
+      const rutas = await rutasElectro(t.dominio);
+      let nElectro = 0;
+      for (const ruta of rutas) {
+        try {
+          const extra = await catalogoVtex(t.dominio, `&fq=C:${ruta}`);
+          nElectro += extra.length;
+          items.push(...extra);
+        } catch (e) {
+          log(`FALLÓ categoría ${t.nombre} ${ruta} -> ${e.message}`);
+        }
+      }
+      log(`Electro ${t.nombre}: ${nElectro} productos en ${rutas.length} categorías`);
+    } catch (e) {
+      log(`FALLÓ electro ${t.nombre} -> ${e.message}`);
+    }
     for (const it of items) {
       let c = catalogo.get(it.ean);
       if (!c) { c = { nombre: it.nombre, marca: it.marca, tiendas: {}, grupos: new Set() }; catalogo.set(it.ean, c); }
@@ -178,12 +214,12 @@ for (const t of tvtex) {
       c.grupos.add(t.grupo || t.nombre);
     }
   } catch (e) {
-    console.log(`FALLÓ catálogo ${t.nombre} -> ${e.message}`);
+    log(`FALLÓ catálogo ${t.nombre} -> ${e.message}`);
     fallos++;
   }
 }
 const comparables = [...catalogo.entries()].filter(([, c]) => c.grupos.size >= 2);
-console.log(`Productos en 2 o más grupos de tiendas (comparables): ${comparables.length}`);
+log(`Productos en 2 o más grupos de tiendas (comparables): ${comparables.length}`);
 
 if (comparables.length > 0) {
   let ids = await mapaEan();
@@ -191,10 +227,10 @@ if (comparables.length > 0) {
   for (let i = 0; i < nuevos.length; i += 300) {
     const lote = nuevos.slice(i, i + 300).map(([ean, c]) => ({ ean, nombre: c.nombre, marca: c.marca }));
     const { error } = await sb.from("productos").upsert(lote, { onConflict: "ean", ignoreDuplicates: true });
-    if (error) { console.log("FALLÓ crear productos -> " + error.message); fallos++; break; }
+    if (error) { log("FALLÓ crear productos -> " + error.message); fallos++; break; }
   }
   ids = await mapaEan();
-  console.log(`Productos nuevos creados: ${nuevos.length}`);
+  log(`Productos nuevos creados: ${nuevos.length}`);
 
   const filas = [];
   for (const [ean, c] of comparables) {
@@ -206,10 +242,10 @@ if (comparables.length > 0) {
   }
   for (let i = 0; i < filas.length; i += 500) {
     const { error } = await sb.from("precios").insert(filas.slice(i, i + 500));
-    if (error) { console.log("FALLÓ guardar precios -> " + error.message); fallos++; }
+    if (error) { log("FALLÓ guardar precios -> " + error.message); fallos++; }
     else ok += Math.min(500, filas.length - i);
   }
-  console.log(`Precios enviados: ${filas.length} (los repetidos de los últimos 7 días se descartan solos)`);
+  log(`Precios enviados: ${filas.length} (los repetidos de los últimos 7 días se descartan solos)`);
 }
 
 // 2) Productos cargados a mano, sin código de barras: búsqueda por nombre
@@ -221,7 +257,7 @@ for (const prod of sinEan) {
     try {
       await guardar(prod.id, t.id, await vtexPrecio(t.dominio, prod), etiqueta);
     } catch (e) {
-      console.log(`FALLÓ ${etiqueta} -> ${e.message}`);
+      log(`FALLÓ ${etiqueta} -> ${e.message}`);
       fallos++;
     }
     await pausa(1500);
@@ -237,11 +273,15 @@ for (const f of fuentes) {
     if (!(d.precio > 0)) throw new Error("Precio inválido");
     await guardar(f.producto_id, f.tienda_id, d, f.referencia);
   } catch (e) {
-    console.log(`FALLÓ ${f.referencia} -> ${e.message}`);
+    log(`FALLÓ ${f.referencia} -> ${e.message}`);
     fallos++;
   }
   await pausa(2000);
 }
 
-console.log(`Listo: ${ok} guardados, ${fallos} con error.`);
+log(`Listo: ${ok} guardados, ${fallos} con error.`);
+try {
+  const filasLog = registro.slice(-400).map((linea) => ({ linea: linea.slice(0, 500) }));
+  if (filasLog.length) await sb.from("log_colector").insert(filasLog);
+} catch { /* el registro es opcional */ }
 if (ok === 0 && fallos > 0) process.exit(1);
