@@ -148,6 +148,36 @@ async function paginaPrecio(url) {
   throw new Error("La página no tiene precio en datos estructurados");
 }
 
+// ---------- Coto: no usa VTEX, busca con Constructor.io ----------
+// Lee un dato dentro de un objeto con una ruta como "data.price[store=200].listPrice"
+function leer(obj, ruta) {
+  let cur = obj;
+  for (const parte of String(ruta).split(".")) {
+    if (cur == null) return undefined;
+    const m = parte.match(/^([^\[]+)(?:\[([^=\]]+)=([^\]]+)\])?$/);
+    if (!m) return undefined;
+    cur = cur[m[1]];
+    if (m[2] !== undefined) {
+      cur = Array.isArray(cur) ? cur.find((x) => x && String(x[m[2]]) === m[3]) : undefined;
+    }
+  }
+  return cur;
+}
+async function cotoPagina(url) {
+  const r = await fetch(url, { headers: { "User-Agent": UA, Accept: "application/json" } });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const j = await r.json();
+  return (j.response && j.response.results) || [];
+}
+function cotoParse(it, c) {
+  let ean = String(leer(it, c.ean) ?? "").trim();
+  if (/^0\d{13}$/.test(ean)) ean = ean.slice(1); // GTIN-14 -> EAN-13
+  const precio = Number(leer(it, c.precio));
+  if (!/^\d{8,14}$/.test(ean) || !(precio > 0)) return null;
+  const marca = leer(it, c.marca);
+  return { ean, nombre: String(leer(it, c.nombre) || ""), marca: marca ? String(marca) : null, precio, cartel: null };
+}
+
 // ---------- Programa principal ----------
 const { error: eLogin } = await sb.auth.signInWithPassword({
   email: process.env.BOT_EMAIL,
@@ -215,6 +245,48 @@ for (const t of tvtex) {
   } catch (e) {
     log(`FALLÓ catálogo ${t.nombre} -> ${e.message}`);
     fallos++;
+  }
+}
+// 1b) Coto (por Constructor.io): categorías y palabras de búsqueda
+{
+  const { data: tc } = await sb.from("tiendas").select("id,grupo").eq("nombre", "Coto").limit(1);
+  if (tc && tc[0]) {
+    const coto = {
+      key: "key_r6xzz4IAoTWcipni", ean: "data.product_main_ean", precio: "data.price[store=200].listPrice",
+      nombre: "value", marca: "data.brand", porPagina: 100, paginas: 20,
+      categorias: ["catv00001254", "catv00001255", "catv00001296", "catv00001260", "catv00001990"],
+      ...(cfg.coto || {}),
+    };
+    const orig = [
+      ...coto.categorias.map((id) => ({ etiqueta: `categoría ${id}`, base: `https://ac.cnstrc.com/browse/group_id/${encodeURIComponent(id)}`, max: coto.paginas })),
+      ...PALABRAS.map((p) => ({ etiqueta: `búsqueda "${p}"`, base: `https://ac.cnstrc.com/search/${encodeURIComponent(p)}`, max: 2 })),
+    ];
+    let muestra = false, nCoto = 0, sinDatos = 0;
+    for (const f of orig) {
+      for (let pag = 1; pag <= f.max; pag++) {
+        try {
+          const url = `${f.base}?key=${encodeURIComponent(coto.key)}&page=${pag}&num_results_per_page=${coto.porPagina}`;
+          const res = await cotoPagina(url);
+          if (!res.length) break;
+          if (!muestra) { muestra = true; log("Coto muestra: " + JSON.stringify(res[0]).slice(0, 450)); }
+          for (const it of res) {
+            const p = cotoParse(it, coto);
+            if (!p) { sinDatos++; continue; }
+            let c = catalogo.get(p.ean);
+            if (!c) { c = { nombre: p.nombre, marca: p.marca, tiendas: {}, grupos: new Set() }; catalogo.set(p.ean, c); }
+            c.tiendas[tc[0].id] = { precio: p.precio, cartel: p.cartel };
+            c.grupos.add(tc[0].grupo || "coto");
+            nCoto++;
+          }
+        } catch (e) {
+          log(`FALLÓ Coto ${f.etiqueta} -> ${e.message}`);
+          fallos++;
+          break;
+        }
+        await pausa(1200);
+      }
+    }
+    log(`Catálogo Coto: ${nCoto} productos con código de barras y precio (${sinDatos} sin esos datos)`);
   }
 }
 const comparables = [...catalogo.entries()].filter(([, c]) => c.grupos.size >= 2);
