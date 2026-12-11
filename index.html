@@ -25,6 +25,7 @@ button:disabled{opacity:.5}
 .item small{color:var(--mute);display:block}
 .item s{color:var(--cartel);font-size:13px}
 .pick{display:block;width:100%;text-align:left;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:6px 0 0;font-weight:400}.pick small{display:block;color:var(--mute);font-size:13px}.pick.sel{border-color:var(--real)}
+.warn{color:var(--bad);font-size:14px;margin-top:8px}
 .hide{display:none}
 </style>
 </head>
@@ -131,6 +132,12 @@ async function refresh(){
   var sub=document.createElement("div");sub.className="sub";
   sub.textContent="Referencia con "+ng+" fuente"+(ng>1?"s":"")+" independiente"+(ng>1?"s":"")+(ng>1?" (de "+money(Math.min.apply(null,vals))+" a "+money(Math.max.apply(null,vals))+")":"")+(ng<3?". Poca información: todavía no es confiable.":".");
   res.appendChild(big);res.appendChild(sub);
+  var mn=Math.min.apply(null,vals),mx=Math.max.apply(null,vals);
+  if(ng>=2&&mn>0&&mx/mn>1.8){
+    var w=document.createElement("div");w.className="warn";
+    w.textContent="Precio dudoso: la tienda más cara cobra "+(mx/mn).toFixed(1).replace(".",",")+" veces lo que la más barata. Puede ser otro envase, un combo o un vendedor externo. Revisalo antes de confiar en esta referencia.";
+    res.appendChild(w);
+  }
   rows.forEach(function(x){
     var d=document.createElement("div");d.className="item";
     var l=document.createElement("div"),a=document.createElement("span"),s=document.createElement("small");
