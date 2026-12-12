@@ -2,6 +2,7 @@
 // Corre en GitHub Actions todos los días.
 // 1) DESCUBRE productos solo: recorre el catálogo de cada tienda VTEX (Carrefour, Jumbo, Disco, Naldo...) y búsquedas de electro,
 //    junta los que están en 2 o más grupos de tiendas (mismo código de barras) y guarda sus precios.
+// 1c) Cada día busca también las marcas de los productos que ya tiene: así el catálogo crece solo.
 // 2) Busca por nombre los productos cargados a mano que no tienen código de barras.
 // 3) Revisa las páginas sueltas de la tabla "fuentes" (si hay).
 import { createClient } from "@supabase/supabase-js";
@@ -178,6 +179,39 @@ function cotoParse(it, c) {
   return { ean, nombre: String(leer(it, c.nombre) || ""), marca: marca ? String(marca) : null, precio, cartel: null };
 }
 
+// ---------- Descubrimiento por marcas (bola de nieve) ----------
+async function leerTodo(tabla, cols) {
+  const out = [];
+  for (let d = 0; ; d += 1000) {
+    const { data, error } = await sb.from(tabla).select(cols).range(d, d + 999);
+    if (error) throw new Error(`Leer ${tabla}: ` + error.message);
+    out.push(...data);
+    if (data.length < 1000) break;
+  }
+  return out;
+}
+// Marcas de los productos que ya tenemos, las más frecuentes primero, que no se buscaron en los últimos 7 días
+async function marcasPendientes(cuantas) {
+  const cuenta = new Map();
+  for (const p of await leerTodo("productos", "marca")) {
+    const nombre = String(p.marca || "").trim();
+    if (nombre.length < 3) continue;
+    const k = norm(nombre);
+    const e = cuenta.get(k) || { nombre, n: 0 };
+    e.n++;
+    cuenta.set(k, e);
+  }
+  const recientes = new Set();
+  for (const h of await leerTodo("marcas_buscadas", "marca,ultima")) {
+    if (Date.now() - new Date(h.ultima).getTime() < 7 * 24 * 3600 * 1000) recientes.add(norm(h.marca));
+  }
+  return [...cuenta.entries()]
+    .filter(([k]) => !recientes.has(k))
+    .sort((a, b) => b[1].n - a[1].n)
+    .slice(0, cuantas)
+    .map(([, e]) => e.nombre);
+}
+
 // ---------- Programa principal ----------
 const { error: eLogin } = await sb.auth.signInWithPassword({
   email: process.env.BOT_EMAIL,
@@ -194,6 +228,10 @@ const cfg = {};
 const PALABRAS = Array.isArray(cfg.palabras) && cfg.palabras.length ? cfg.palabras : PALABRAS_ELECTRO;
 const MAX_BUSQUEDA = Number(cfg.max_por_busqueda) || 200;
 log(`Configuración: ${PALABRAS.length} palabras de búsqueda, hasta ${MAX_BUSQUEDA} resultados por búsqueda`);
+
+const MARCAS_POR_CORRIDA = Number(cfg.marcas_por_corrida) || 60;
+const marcas = await marcasPendientes(MARCAS_POR_CORRIDA);
+log(`Marcas para buscar hoy: ${marcas.length}`);
 
 let ok = 0, fallos = 0;
 async function guardar(producto_id, tienda_id, d, etiqueta) {
@@ -236,6 +274,17 @@ for (const t of tvtex) {
       }
     }
     log(`Electro ${t.nombre}: ${nElectro} productos en ${PALABRAS.length} búsquedas`);
+    let nMarcas = 0;
+    for (const marca of marcas) {
+      try {
+        const extra = await catalogoVtex(t.dominio, `&ft=${encodeURIComponent(marca)}`, 100);
+        nMarcas += extra.length;
+        items.push(...extra);
+      } catch (e) {
+        log(`FALLÓ marca "${marca}" en ${t.nombre} -> ${e.message}`);
+      }
+    }
+    log(`Marcas ${t.nombre}: ${nMarcas} productos en ${marcas.length} marcas`);
     for (const it of items) {
       let c = catalogo.get(it.ean);
       if (!c) { c = { nombre: it.nombre, marca: it.marca, tiendas: {}, grupos: new Set() }; catalogo.set(it.ean, c); }
@@ -260,6 +309,7 @@ for (const t of tvtex) {
     const orig = [
       ...coto.categorias.map((id) => ({ etiqueta: `categoría ${id}`, base: `https://ac.cnstrc.com/browse/group_id/${encodeURIComponent(id)}`, max: coto.paginas })),
       ...PALABRAS.map((p) => ({ etiqueta: `búsqueda "${p}"`, base: `https://ac.cnstrc.com/search/${encodeURIComponent(p)}`, max: 2 })),
+      ...marcas.map((m) => ({ etiqueta: `marca "${m}"`, base: `https://ac.cnstrc.com/search/${encodeURIComponent(m)}`, max: 1 })),
     ];
     let muestra = false, nCoto = 0, sinDatos = 0;
     for (const f of orig) {
@@ -350,6 +400,13 @@ for (const f of fuentes) {
   await pausa(2000);
 }
 
+if (marcas.length) {
+  const { error } = await sb.from("marcas_buscadas").upsert(
+    marcas.map((marca) => ({ marca, ultima: new Date().toISOString() })),
+    { onConflict: "marca" }
+  );
+  if (error) log("FALLÓ guardar marcas -> " + error.message);
+}
 log(`Listo: ${ok} guardados, ${fallos} con error.`);
 try {
   const filasLog = registro.slice(-400).map((linea) => ({ linea: linea.slice(0, 500) }));
